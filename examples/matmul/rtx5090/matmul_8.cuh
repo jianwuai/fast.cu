@@ -1,0 +1,341 @@
+#pragma once
+
+#include <cmath>
+#include <iostream>
+#include <vector>
+
+#include <cuda.h>
+#include <cuda/barrier>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+
+#include "./utils.cuh"
+
+namespace ac4k {
+namespace kernel8 {
+
+using barrier = cuda::barrier<cuda::thread_scope_block>;
+namespace cde = cuda::device::experimental;
+
+//===----------------------------------------------------------------------===//
+// Define tile size for block level, warp level and atomic level
+//===----------------------------------------------------------------------===//
+
+/// Block level tile size
+const int TILE_BLOCK_M = 128;
+const int TILE_BLOCK_N = 128;
+const int TILE_BLOCK_K = 32;
+const int TILE_BLOCK_A_ELES = TILE_BLOCK_M * TILE_BLOCK_K;
+const int TILE_BLOCK_B_ELES = TILE_BLOCK_N * TILE_BLOCK_K;
+const int TILE_IN_ELES = TILE_BLOCK_A_ELES + TILE_BLOCK_B_ELES;
+
+/// Warp level tile size
+const int TILE_WARP_M = 64;
+const int TILE_WARP_N = 64;
+const int TILE_WARP_K = 32;
+
+/// Atomic level tile size
+const int TILE_ATOMIC_M = 16;
+const int TILE_ATOMIC_N = 8;
+const int TILE_ATOMIC_K = 16;
+
+const int WARP_M_NUM = TILE_BLOCK_M / TILE_WARP_M;
+const int WARP_N_NUM = TILE_BLOCK_N / TILE_WARP_N;
+
+//===----------------------------------------------------------------------===//
+// Define mutiple buffer stage
+//===----------------------------------------------------------------------===//
+
+const int STAGE = 2;
+
+//===----------------------------------------------------------------------===//
+// Consumer & Producer
+//===----------------------------------------------------------------------===//
+
+const int CONSUMER_THREAD_NUM = WARP_M_NUM * WARP_N_NUM * 32;
+const int PRODUCER_THREAD_NUM = 32;
+
+//===----------------------------------------------------------------------===//
+// Create tma tensor map
+//===----------------------------------------------------------------------===//
+
+template <int BlockMajorSize, int BlockMinorSize,
+          CUtensorMapSwizzle Swizzle = CU_TENSOR_MAP_SWIZZLE_NONE>
+__forceinline__ CUtensorMap create_tensor_map(__nv_bfloat16 *gmem_ptr,
+                                              int global_major_size,
+                                              int global_minor_size) {
+  CUtensorMap template_tensor_map{};
+
+  void *gmem_address = (void *)gmem_ptr;
+  uint64_t gmem_prob_shape[5] = {static_cast<uint64_t>(global_minor_size),
+                                 static_cast<uint64_t>(global_major_size), 1, 1,
+                                 1};
+  uint64_t gmem_prob_stride[5] = {sizeof(__nv_bfloat16),
+                                  sizeof(__nv_bfloat16) * global_minor_size, 0,
+                                  0, 0};
+  uint32_t smem_box_shape[5] = {static_cast<uint64_t>(BlockMinorSize),
+                                static_cast<uint64_t>(BlockMajorSize), 1, 1, 1};
+  uint32_t smem_box_stride[5] = {1, 1, 1, 1, 1};
+
+  cuTensorMapEncodeTiled(
+      &template_tensor_map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, gmem_address,
+      gmem_prob_shape, gmem_prob_stride + 1, smem_box_shape, smem_box_stride,
+      CU_TENSOR_MAP_INTERLEAVE_NONE, Swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+
+  return template_tensor_map;
+}
+
+//===----------------------------------------------------------------------===//
+// Matrix matmul kernel
+// A/B/C bf16 dtype, accumulator dtype:float
+// A shape:MxK stride:Kx1 matrix, row major
+// B shape:KxN stride:1xK matrix, col major
+// C shape:MxN stride:1xM matrix, col major
+//===----------------------------------------------------------------------===//
+
+template <CUtensorMapSwizzle Swizzle>
+__launch_bounds__(CONSUMER_THREAD_NUM + PRODUCER_THREAD_NUM) __global__
+    void mma_kernel(const __nv_bfloat16 *A, const __nv_bfloat16 *B,
+                    __nv_bfloat16 *C, int M, int N, int K,
+                    const __grid_constant__ CUtensorMap a_tensor_map,
+                    const __grid_constant__ CUtensorMap b_tensor_map) {
+  //===----------------------------------------------------------------------===//
+  // Distribute for block, warp
+  //===----------------------------------------------------------------------===//
+
+  int tid = threadIdx.x;
+  bool is_consumer = tid < CONSUMER_THREAD_NUM;
+  bool is_producer = tid >= CONSUMER_THREAD_NUM;
+
+  int block_m = blockIdx.y * TILE_BLOCK_M;
+  int block_n = blockIdx.x * TILE_BLOCK_N;
+  int warp_id_m = tid / 32 / WARP_N_NUM;
+  int warp_id_n = tid / 32 % WARP_N_NUM;
+  int warp_m = warp_id_m * TILE_WARP_M;
+  int warp_n = warp_id_n * TILE_WARP_N;
+  int lane_id = tid % 32;
+
+  //===----------------------------------------------------------------------===//
+  // Define fragment for a, b and c operand
+  //===----------------------------------------------------------------------===//
+
+  AFrag_16x16<__nv_bfloat16> a_frag;
+  BFrag_16x8<__nv_bfloat16> b_frag;
+  CFrag_16x8<float> c_frag[TILE_WARP_M / TILE_ATOMIC_M]
+                          [TILE_WARP_N / TILE_ATOMIC_N];
+
+  /// Init c fragment with 0.0
+  if (is_consumer) {
+#pragma unroll
+    for (int row = 0; row < TILE_WARP_M / TILE_ATOMIC_M; ++row) {
+#pragma unroll
+      for (int col = 0; col < TILE_WARP_N / TILE_ATOMIC_N; ++col) {
+#pragma unroll
+        for (int i = 0; i < c_frag[row][col].ne; ++i) {
+          c_frag[row][col].x[i] = 0.0f;
+        }
+      }
+    }
+  }
+
+  //===----------------------------------------------------------------------===//
+  // Define shared memory for a and b operand
+  //===----------------------------------------------------------------------===//
+
+  extern __shared__ __align__(1024) __nv_bfloat16 smem[];
+  __nv_bfloat16 *a_shared = smem;
+  __nv_bfloat16 *b_shared = a_shared + STAGE * TILE_BLOCK_A_ELES;
+
+  //===----------------------------------------------------------------------===//
+  // Define brrier for a and b tma
+  //===----------------------------------------------------------------------===//
+
+  __shared__ barrier empty_bar[STAGE];
+  __shared__ barrier full_bar[STAGE];
+  if (is_producer) {
+#pragma unroll
+    for (int i = 0; i < STAGE; ++i) {
+      init(&empty_bar[i], CONSUMER_THREAD_NUM + 1);
+      init(&full_bar[i], CONSUMER_THREAD_NUM + 1);
+    }
+    cde::fence_proxy_async_shared_cta();
+  }
+  __syncthreads();
+
+  //===----------------------------------------------------------------------===//
+  // Producer
+  //===----------------------------------------------------------------------===//
+
+  if (is_producer && tid == CONSUMER_THREAD_NUM) {
+    for (int block_k = 0, stage = 0; block_k < K;
+         block_k += TILE_BLOCK_K, ++stage) {
+      if (stage == STAGE) {
+        stage = 0;
+      }
+
+      empty_bar[stage].arrive_and_wait();
+
+      cde::cp_async_bulk_tensor_2d_global_to_shared(
+          a_shared + stage * TILE_BLOCK_A_ELES, &a_tensor_map, block_k, block_m,
+          full_bar[stage]);
+      cde::cp_async_bulk_tensor_2d_global_to_shared(
+          b_shared + stage * TILE_BLOCK_B_ELES, &b_tensor_map, block_k, block_n,
+          full_bar[stage]);
+
+      cuda::device::barrier_arrive_tx(full_bar[stage], 1,
+                                      TILE_IN_ELES * sizeof(__nv_bfloat16));
+    } // end loop block_k
+  }
+
+  //===----------------------------------------------------------------------===//
+  // Consumer
+  //===----------------------------------------------------------------------===//
+
+  if (is_consumer) {
+#pragma unroll
+    for (int i = 0; i < STAGE; ++i) {
+      (void)empty_bar[i].arrive();
+    }
+
+    //===----------------------------------------------------------------------===//
+    // Loop
+    //===----------------------------------------------------------------------===//
+
+    for (int block_k = 0, stage = 0; block_k < K;
+         block_k += TILE_BLOCK_K, ++stage) {
+      if (stage == STAGE) {
+        stage = 0;
+      }
+
+      full_bar[stage].arrive_and_wait();
+
+#pragma unroll
+      for (int warp_k = 0; warp_k < TILE_BLOCK_K; warp_k += TILE_WARP_K) {
+#pragma unroll
+        for (int atomic_k = 0; atomic_k < TILE_WARP_K;
+             atomic_k += TILE_ATOMIC_K) {
+
+#pragma unroll
+          for (int atomic_m_cnt = 0; atomic_m_cnt < TILE_WARP_M / TILE_ATOMIC_M;
+               ++atomic_m_cnt) {
+            int atomic_m = atomic_m_cnt * TILE_ATOMIC_M;
+
+            /// Load shared to fragment for A operand
+            int *a_regs = (int *)a_frag.x;
+            int a_shared_row = warp_m + atomic_m + (lane_id % 16);
+            int a_shared_col = warp_k + atomic_k + (lane_id / 16) * 8;
+            int a_shared_row_swiz = SwizzleIndexMap<Swizzle>::get_row(
+                a_shared_row, a_shared_col, sizeof(__nv_bfloat16));
+            int a_shared_col_swiz = SwizzleIndexMap<Swizzle>::get_col(
+                a_shared_row, a_shared_col, sizeof(__nv_bfloat16));
+            uint32_t a_addr = __cvta_generic_to_shared(
+                a_shared + stage * TILE_BLOCK_A_ELES +
+                a_shared_row_swiz * TILE_BLOCK_K + a_shared_col_swiz);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+                         "{%0, %1, %2, %3}, [%4];"
+                         : "=r"(a_regs[0]), "=r"(a_regs[1]), "=r"(a_regs[2]),
+                           "=r"(a_regs[3])
+                         : "r"(a_addr));
+
+#pragma unroll
+            for (int atomic_n_cnt = 0;
+                 atomic_n_cnt < TILE_WARP_N / TILE_ATOMIC_N; ++atomic_n_cnt) {
+              int atomic_n = atomic_n_cnt * TILE_ATOMIC_N;
+
+              /// Load shared to fragment for B operand
+              int *b_regs = (int *)b_frag.x;
+              int b_shared_row = warp_n + atomic_n + (lane_id % 8);
+              int b_shared_col = warp_k + atomic_k + ((lane_id % 16) / 8) * 8;
+              int b_shared_row_swiz = SwizzleIndexMap<Swizzle>::get_row(
+                  b_shared_row, b_shared_col, sizeof(__nv_bfloat16));
+              int b_shared_col_swiz = SwizzleIndexMap<Swizzle>::get_col(
+                  b_shared_row, b_shared_col, sizeof(__nv_bfloat16));
+              uint32_t b_addr = __cvta_generic_to_shared(
+                  b_shared + stage * TILE_BLOCK_B_ELES +
+                  b_shared_row_swiz * TILE_BLOCK_K + b_shared_col_swiz);
+              asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 "
+                           "{%0, %1}, [%2];"
+                           : "=r"(b_regs[0]), "=r"(b_regs[1])
+                           : "r"(b_addr));
+
+              /// Perform mma
+              asm volatile(
+                  "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                  "{%0, %1, %2, %3}, "
+                  "{%4, %5, %6, %7}, "
+                  "{%8, %9}, "
+                  "{%0, %1, %2, %3};\n"
+                  : "+f"(c_frag[atomic_m_cnt][atomic_n_cnt].x[0]),
+                    "+f"(c_frag[atomic_m_cnt][atomic_n_cnt].x[1]),
+                    "+f"(c_frag[atomic_m_cnt][atomic_n_cnt].x[2]),
+                    "+f"(c_frag[atomic_m_cnt][atomic_n_cnt].x[3])
+                  : "r"(a_regs[0]), "r"(a_regs[1]), "r"(a_regs[2]),
+                    "r"(a_regs[3]), "r"(b_regs[0]), "r"(b_regs[1]));
+            } // end loop atomic_n_cnt
+          } // end loop atomic_m_cnt
+        } // end loop atomic_k
+      } // end loop warp_k
+
+      (void)empty_bar[stage].arrive();
+    } // end loop block_k
+
+    //===----------------------------------------------------------------------===//
+    // Epilogue
+    //===----------------------------------------------------------------------===//
+
+#pragma unroll
+    for (int atomic_m_cnt = 0; atomic_m_cnt < TILE_WARP_M / TILE_ATOMIC_M;
+         ++atomic_m_cnt) {
+#pragma unroll
+      for (int atomic_n_cnt = 0; atomic_n_cnt < TILE_WARP_N / TILE_ATOMIC_N;
+           ++atomic_n_cnt) {
+#pragma unroll
+        for (int i = 0; i < c_frag[atomic_m_cnt][atomic_n_cnt].ne; ++i) {
+          int thread_m = atomic_m_cnt * TILE_ATOMIC_M +
+                         c_frag[atomic_m_cnt][atomic_n_cnt].get_row(lane_id, i);
+          int thread_n = atomic_n_cnt * TILE_ATOMIC_N +
+                         c_frag[atomic_m_cnt][atomic_n_cnt].get_col(lane_id, i);
+          int m = block_m + warp_m + thread_m;
+          int n = block_n + warp_n + thread_n;
+          C[m + n * M] =
+              __float2bfloat16_rn(c_frag[atomic_m_cnt][atomic_n_cnt].x[i]);
+        }
+      }
+    }
+  }
+}
+
+} // namespace kernel8
+
+void run_mma_kernel8(int M, int N, int K, __nv_bfloat16 *A, __nv_bfloat16 *B,
+                     __nv_bfloat16 *C) {
+  using namespace kernel8;
+
+  /// grid and block size
+  dim3 grid(N / TILE_BLOCK_N, M / TILE_BLOCK_M);
+  dim3 block(CONSUMER_THREAD_NUM + PRODUCER_THREAD_NUM);
+
+  /// tma description
+  CUtensorMap a_tensor_map =
+      create_tensor_map<TILE_BLOCK_M, TILE_BLOCK_K, CU_TENSOR_MAP_SWIZZLE_64B>(
+          A, M, K);
+  CUtensorMap b_tensor_map =
+      create_tensor_map<TILE_BLOCK_N, TILE_BLOCK_K, CU_TENSOR_MAP_SWIZZLE_64B>(
+          B, N, K);
+
+  /// Set dynamic shared memory size
+  auto *kernel = mma_kernel<CU_TENSOR_MAP_SWIZZLE_64B>;
+  size_t smem_size = (TILE_BLOCK_A_ELES * sizeof(__nv_bfloat16) +
+                      TILE_BLOCK_B_ELES * sizeof(__nv_bfloat16)) *
+                     STAGE;
+  CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+
+  /// launch kernel
+  kernel<<<grid, block, smem_size>>>(A, B, C, M, N, K, a_tensor_map,
+                                     b_tensor_map);
+}
+
+} // end namespace ac4k
